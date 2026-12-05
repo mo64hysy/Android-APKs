@@ -30,7 +30,12 @@ import jp.mo64.wifisilentmode.wifi.WifiState
 
 class MainActivity : ComponentActivity() {
     private var wifiPermissionGranted by mutableStateOf(false)
+    private var notificationPolicyGranted by mutableStateOf(false)
     private fun updatePermissionState() { wifiPermissionGranted = WifiState.hasSsidPermission(this) }
+    private fun updateNotificationPolicyState() {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationPolicyGranted = manager.isNotificationPolicyAccessGranted
+    }
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         updatePermissionState()
@@ -39,10 +44,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         updatePermissionState()
+        updateNotificationPolicyState()
         setContent {
             WifiSilentScreen(
                 context = this,
                 permissionGranted = wifiPermissionGranted,
+                notificationPolicyGranted = notificationPolicyGranted,
                 onRequestPermission = { requestWifiPermissions() },
                 onOpenSettings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) },
                 onOpenLocationSettings = { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
@@ -55,6 +62,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         updatePermissionState()
+        updateNotificationPolicyState()
     }
 
     private fun requestWifiPermissions() {
@@ -72,6 +80,7 @@ class MainActivity : ComponentActivity() {
 private fun WifiSilentScreen(
     context: Context,
     permissionGranted: Boolean,
+    notificationPolicyGranted: Boolean,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenLocationSettings: () -> Unit,
@@ -83,8 +92,6 @@ private fun WifiSilentScreen(
     var currentSsid by remember { mutableStateOf<String?>(null) }
     var headphonesConnected by remember { mutableStateOf(HeadphoneState.isConnected(context)) }
     var actions by remember { mutableStateOf(AppPrefs.allActions(context)) }
-    val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    var notificationPolicyGranted by remember { mutableStateOf(notificationManager.isNotificationPolicyAccessGranted) }
 
     DisposableEffect(context, permissionGranted) {
         if (permissionGranted) {
