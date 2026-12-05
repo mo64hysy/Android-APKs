@@ -1,6 +1,7 @@
 package jp.mo64.wifisilentmode
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -20,17 +21,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import jp.mo64.wifisilentmode.audio.HeadphoneState
 import jp.mo64.wifisilentmode.data.AppPrefs
+import jp.mo64.wifisilentmode.data.ModeAction
 import jp.mo64.wifisilentmode.service.MonitorService
 import jp.mo64.wifisilentmode.silent.SilentMode
 import jp.mo64.wifisilentmode.wifi.WifiState
 
 class MainActivity : ComponentActivity() {
     private var wifiPermissionGranted by mutableStateOf(false)
-
-    private fun updatePermissionState() {
-        wifiPermissionGranted = WifiState.hasSsidPermission(this)
-    }
+    private fun updatePermissionState() { wifiPermissionGranted = WifiState.hasSsidPermission(this) }
 
     private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         updatePermissionState()
@@ -44,12 +44,9 @@ class MainActivity : ComponentActivity() {
                 context = this,
                 permissionGranted = wifiPermissionGranted,
                 onRequestPermission = { requestWifiPermissions() },
-                onOpenSettings = {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                },
-                onOpenLocationSettings = {
-                    startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                }
+                onOpenSettings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) },
+                onOpenLocationSettings = { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) },
+                onOpenNotificationPolicySettings = { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
             )
         }
         requestWifiPermissions()
@@ -66,28 +63,28 @@ class MainActivity : ComponentActivity() {
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-        }.distinct().filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }
+        }.distinct().filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (requested.isNotEmpty()) permissionRequest.launch(requested.toTypedArray())
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun WifiSilentScreen(
     context: Context,
     permissionGranted: Boolean,
     onRequestPermission: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenLocationSettings: () -> Unit
+    onOpenLocationSettings: () -> Unit,
+    onOpenNotificationPolicySettings: () -> Unit
 ) {
     var enabled by remember { mutableStateOf(AppPrefs.enabled(context)) }
-    var arrivalEnabled by remember { mutableStateOf(AppPrefs.arrivalEnabled(context)) }
-    var departureEnabled by remember { mutableStateOf(AppPrefs.departureEnabled(context)) }
     var saved by remember { mutableStateOf(AppPrefs.ssids(context).toList().sorted()) }
     var connected by remember { mutableStateOf(WifiState.connected(context)) }
     var currentSsid by remember { mutableStateOf<String?>(null) }
+    var headphonesConnected by remember { mutableStateOf(HeadphoneState.isConnected(context)) }
+    var actions by remember { mutableStateOf(AppPrefs.allActions(context)) }
+    val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    var notificationPolicyGranted by remember { mutableStateOf(notificationManager.isNotificationPolicyAccessGranted) }
 
     DisposableEffect(context, permissionGranted) {
         if (permissionGranted) {
@@ -96,98 +93,130 @@ private fun WifiSilentScreen(
                 connected = isWifi
                 currentSsid = ssid
             }
-            try {
-                cm.registerDefaultNetworkCallback(callback)
-            } catch (_: Exception) {
-                currentSsid = null
-            }
-            onDispose {
-                try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) { }
-            }
+            try { cm.registerDefaultNetworkCallback(callback) } catch (_: Exception) { currentSsid = null }
+            onDispose { try { cm.unregisterNetworkCallback(callback) } catch (_: Exception) { } }
         } else {
             currentSsid = null
             onDispose { }
         }
     }
 
+    DisposableEffect(context) {
+        val callback = HeadphoneState.register(context) { headphonesConnected = it }
+        onDispose { HeadphoneState.unregister(context, callback) }
+    }
+
     val isHome = currentSsid?.let { it in saved }
+    val eventRows = listOf(
+        AppPrefs.WIFI_CONNECTED to "登録Wi-Fiに接続",
+        AppPrefs.WIFI_DISCONNECTED to "登録Wi-Fiから切断",
+        AppPrefs.WIFI_HEADPHONE_CONNECTED to "Wi-Fiあり時：イヤホン接続",
+        AppPrefs.WIFI_HEADPHONE_DISCONNECTED to "Wi-Fiあり時：イヤホン切断",
+        AppPrefs.NO_WIFI_HEADPHONE_CONNECTED to "Wi-Fi無し時：イヤホン接続",
+        AppPrefs.NO_WIFI_HEADPHONE_DISCONNECTED to "Wi-Fi無し時：イヤホン切断"
+    )
 
     MaterialTheme {
         Scaffold(topBar = { TopAppBar(title = { Text("Wi-Fiマナーモード") }) }) { insets ->
-            Column(
-                Modifier.fillMaxSize().padding(insets).padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
+            Column(Modifier.fillMaxSize().padding(insets).padding(horizontal = 16.dp, vertical = 12.dp)) {
                 Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text("現在の状態", style = MaterialTheme.typography.titleMedium)
                         Text("Wi-Fi：${currentSsid ?: if (connected) "SSID取得中／取得不可" else "未接続"}")
-                        Text("判定：${when { !connected -> "外出先"; isHome == true -> "自宅"; isHome == false -> "外出先"; else -> "判定保留" }}")
-                        Text("マナーモード：${SilentMode.label(context)}")
-                        Text("自動化：${if (enabled) "ON" else "OFF"}")
+                        Text("登録Wi-Fi判定：${when { !connected -> "未接続"; isHome == true -> "あり"; isHome == false -> "なし"; else -> "判定保留" }}")
+                        Text("イヤホン：${if (headphonesConnected) "接続中" else "未接続"}")
+                        Text("モード：${SilentMode.label(context)}")
                     }
                 }
+
                 if (!permissionGranted) {
-                    Text("アプリを閉じてもSSIDを取得するには、位置情報を「常に許可」にする必要があります。位置情報そのものを取得・保存することはありません。下の「アプリの権限設定を開く」から位置情報の許可を変更してください。")
+                    Text("バックグラウンドで登録Wi-Fiを判定するには、位置情報を「常に許可」にしてください。位置情報そのものは取得・保存しません。", Modifier.padding(top = 8.dp))
                     Button(onClick = onRequestPermission) { Text("必要な権限を許可") }
                     OutlinedButton(onClick = onOpenSettings) { Text("アプリの権限設定を開く") }
                 } else if (connected && currentSsid == null) {
-                    Text("SSIDを取得できません。端末の位置情報設定がONになっているか確認してください。位置情報そのものは取得しません。")
+                    Text("SSIDを取得できません。位置情報の設定を確認してください。")
                     OutlinedButton(onClick = onOpenLocationSettings) { Text("位置情報の設定を開く") }
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("自動切り替え")
+
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Column(Modifier.weight(1f)) {
+                        Text("自動切り替え", style = MaterialTheme.typography.titleMedium)
+                        Text("登録Wi-Fiとイヤホンの状態を監視", style = MaterialTheme.typography.bodySmall)
+                    }
                     Switch(checked = enabled, onCheckedChange = { value ->
                         enabled = value
                         AppPrefs.setEnabled(context, value)
                         val service = Intent(context, MonitorService::class.java)
-                        if (value) ContextCompat.startForegroundService(context, service)
-                        else context.stopService(service)
+                        if (value) ContextCompat.startForegroundService(context, service) else context.stopService(service)
                     })
                 }
-                HorizontalDivider()
-                Text("切り替え動作", style = MaterialTheme.typography.titleMedium)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) {
-                        Text("家に入った時")
-                        Text("通常モードに切り替え", style = MaterialTheme.typography.bodySmall)
+
+                if (!notificationPolicyGranted) {
+                    Text("「ミュート」を使うには、通知へのアクセス許可が必要です。", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = onOpenNotificationPolicySettings) { Text("通知ポリシーへのアクセスを許可") }
+                }
+
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                Text("イベントごとの動作", style = MaterialTheme.typography.titleMedium)
+                Text("「Wi-Fiあり／無し」は登録済みWi-Fiへの接続状態です。", style = MaterialTheme.typography.bodySmall)
+
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(eventRows) { (key, label) ->
+                        ActionSetting(
+                            title = label,
+                            action = actions[key] ?: ModeAction.NONE,
+                            onActionChanged = { newAction ->
+                                AppPrefs.setAction(context, key, newAction)
+                                actions = actions + (key to newAction)
+                            }
+                        )
+                        HorizontalDivider()
                     }
-                    Switch(checked = arrivalEnabled, onCheckedChange = {
-                        arrivalEnabled = it
-                        AppPrefs.setArrivalEnabled(context, it)
-                    })
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) {
-                        Text("家から出た時")
-                        Text("バイブレーションに切り替え", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(checked = departureEnabled, onCheckedChange = {
-                        departureEnabled = it
-                        AppPrefs.setDepartureEnabled(context, it)
-                    })
-                }
-                Text("自宅Wi-Fi", style = MaterialTheme.typography.titleMedium)
-                Button(
-                    onClick = {
-                        currentSsid?.let {
-                            AppPrefs.add(context, it)
-                            saved = AppPrefs.ssids(context).toList().sorted()
+                    item {
+                        Spacer(Modifier.height(8.dp))
+                        Text("登録Wi-Fi", style = MaterialTheme.typography.titleMedium)
+                        Button(
+                            onClick = {
+                                currentSsid?.let {
+                                    AppPrefs.add(context, it)
+                                    saved = AppPrefs.ssids(context).toList().sorted()
+                                }
+                            },
+                            enabled = currentSsid != null
+                        ) { Text("現在のWi-Fiを登録") }
+                        if (saved.isEmpty()) Text("登録済みWi-Fiはありません")
+                        saved.forEach { name ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(name, Modifier.weight(1f).padding(top = 12.dp))
+                                TextButton(onClick = {
+                                    AppPrefs.remove(context, name)
+                                    saved = AppPrefs.ssids(context).toList().sorted()
+                                }) { Text("削除") }
+                            }
                         }
-                    },
-                    enabled = currentSsid != null
-                ) { Text("現在のWi-Fiを自宅として登録") }
-                if (saved.isEmpty()) Text("登録済みWi-Fiはありません")
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(saved) { name ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(name, modifier = Modifier.weight(1f).padding(top = 10.dp))
-                            TextButton(onClick = {
-                                AppPrefs.remove(context, name)
-                                saved = AppPrefs.ssids(context).toList().sorted()
-                            }) { Text("削除") }
-                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionSetting(title: String, action: ModeAction, onActionChanged: (ModeAction) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(vertical = 7.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(title, Modifier.weight(1f).padding(top = 10.dp))
+        Box {
+            OutlinedButton(onClick = { expanded = true }) { Text(action.label) }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                ModeAction.entries.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(option.label) },
+                        onClick = {
+                            onActionChanged(option)
+                            expanded = false
+                        }
+                    )
                 }
             }
         }
